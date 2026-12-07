@@ -99,7 +99,7 @@ public class JdbcBasePlugin extends BasePlugin {
     private static final String HIVE_DEFAULT_DRIVER_CLASS = "org.apache.hive.jdbc.HiveDriver";
     private static final String MYSQL_DRIVER_PREFIX = "com.mysql.";
     private static final String JDBC_DATE_WIDE_RANGE = "jdbc.date.wideRange";
-    private static final String POSTGRESQL_URL_PREFIX = "jdbc:postgresql://";
+    private static final String POSTGRESQL_URL_PREFIX = "jdbc:postgresql:";
 
     private enum TransactionIsolation {
         READ_UNCOMMITTED(1),
@@ -167,6 +167,7 @@ public class JdbcBasePlugin extends BasePlugin {
 
     private final ConnectionManager connectionManager;
     private final SecureLogin secureLogin;
+    private final PxfJdbcProperties jdbcProperties;
 
     // Flag which is used when the year might contain more than 4 digits in `date` or 'timestamp'
     protected boolean isDateWideRange;
@@ -183,17 +184,33 @@ public class JdbcBasePlugin extends BasePlugin {
      * ConnectionManager and SecureLogin.
      */
     JdbcBasePlugin() {
-        this(SpringContext.getBean(ConnectionManager.class), SpringContext.getBean(SecureLogin.class));
+        this(SpringContext.getBean(ConnectionManager.class),
+                SpringContext.getBean(SecureLogin.class),
+                SpringContext.getBean(PxfJdbcProperties.class));
     }
 
     /**
-     * Creates a new instance with the given ConnectionManager and ConfigurationFactory
+     * Creates a new instance with the given ConnectionManager and SecureLogin
+     * and the default PXF JDBC properties
      *
      * @param connectionManager connection manager instance
+     * @param secureLogin       secure login instance
      */
     JdbcBasePlugin(ConnectionManager connectionManager, SecureLogin secureLogin) {
+        this(connectionManager, secureLogin, new PxfJdbcProperties());
+    }
+
+    /**
+     * Creates a new instance with the given ConnectionManager, SecureLogin and PXF JDBC properties
+     *
+     * @param connectionManager connection manager instance
+     * @param secureLogin       secure login instance
+     * @param jdbcProperties    PXF JDBC properties from pxf-application.properties
+     */
+    JdbcBasePlugin(ConnectionManager connectionManager, SecureLogin secureLogin, PxfJdbcProperties jdbcProperties) {
         this.connectionManager = connectionManager;
         this.secureLogin = secureLogin;
+        this.jdbcProperties = jdbcProperties;
     }
 
     @Override
@@ -318,9 +335,11 @@ public class JdbcBasePlugin extends BasePlugin {
                 jdbcUser = context.getUser();
             }
         }
-        if (jdbcUser != null && !jdbcUser.isEmpty()) {
+        if (jdbcUser != null) {
             LOG.debug("Effective JDBC user {}", jdbcUser);
             connectionConfiguration.setProperty("user", jdbcUser);
+        } else {
+            LOG.debug("JDBC user has not been set");
         }
 
         if (LOG.isDebugEnabled()) {
@@ -333,15 +352,14 @@ public class JdbcBasePlugin extends BasePlugin {
 
         // This must be the last parameter parsed, as we output connectionConfiguration earlier
         // Optional parameter. By default, corresponding connectionConfiguration property is not set
+        // The password is passed even when the user comes from the JDBC URL
         String jdbcPassword = configuration.get(JDBC_PASSWORD_PROPERTY_NAME);
-        if (jdbcUser != null) {
-            if (jdbcPassword != null && !jdbcPassword.isEmpty()) {
-                LOG.debug("Connection password: {}", ConnectionManager.maskPassword(jdbcPassword));
-                connectionConfiguration.setProperty("password", jdbcPassword);
-            }
+        if (jdbcPassword != null) {
+            LOG.debug("Connection password: {}", ConnectionManager.maskPassword(jdbcPassword));
+            connectionConfiguration.setProperty("password", jdbcPassword);
         }
 
-        assertJDBC(jdbcUrl, jdbcUser, jdbcPassword);
+        assertJDBC(jdbcUrl, configuration);
 
         // connection pool is optional, enabled by default
         isConnectionPoolUsed = configuration.getBoolean(JDBC_CONNECTION_POOL_ENABLED_PROPERTY_NAME, true);
@@ -405,21 +423,39 @@ public class JdbcBasePlugin extends BasePlugin {
     }
 
     /**
-     * Asserts whether all required JDBC URL params/properties set, throws IllegalArgumentException otherwise
+     * Asserts whether all required JDBC URL params/properties set, throws IllegalArgumentException otherwise.
+     * The check applies only to PostgreSQL URLs and can be turned off with
+     * {@value PxfJdbcProperties#POSTGRES_HARDENING_PROPERTY}=false in pxf-application.properties.
      *
-     * @param jdbcUrl   connection string
-     * @param username  username from properties (outside of connection string)
-     * @param password  password from properties (outside of connection string)
+     * @param jdbcUrl       connection string
+     * @param configuration server configuration with jdbc.user and jdbc.password (from LOCATION or XML)
      */
-    private void assertJDBC(String jdbcUrl, String username, String password) {
+    private void assertJDBC(String jdbcUrl, Configuration configuration) {
         if (!StringUtils.startsWith(jdbcUrl, POSTGRESQL_URL_PREFIX)) {
             return;
         }
 
-        // For PostgreSQL we enforce users to specify username and password
-        Properties urlProperties = Driver.parseURL(jdbcUrl, null);
+        if (!jdbcProperties.getPostgres().isHardening()) {
+            LOG.debug("PostgreSQL JDBC hardening is disabled by {}, skipping user and password checks",
+                    PxfJdbcProperties.POSTGRES_HARDENING_PROPERTY);
+            return;
+        }
+
+        // With user impersonation the Greenplum user replaces jdbc.user
+        String username = configuration.getBoolean(CONFIG_KEY_SERVICE_USER_IMPERSONATION, false)
+                ? context.getUser()
+                : configuration.get(JDBC_USER_PROPERTY_NAME);
+        String password = configuration.get(JDBC_PASSWORD_PROPERTY_NAME);
+
+        // For PostgreSQL we enforce users to specify username and password.
+        // Empty defaults keep the driver from taking them from pg_service.conf or .pgpass,
+        // so only values written in the URL are returned.
+        Properties defaults = new Properties();
+        defaults.setProperty(PGProperty.USER.getName(), "");
+        defaults.setProperty(PGProperty.PASSWORD.getName(), "");
+        Properties urlProperties = Driver.parseURL(jdbcUrl, defaults);
         if (urlProperties == null) {
-            throw new IllegalArgumentException("Invalid PostgreSQL JDBC URL format provided: " + jdbcUrl);
+            throw new IllegalArgumentException("Invalid PostgreSQL JDBC URL format provided.");
         }
 
         String urlUsername = urlProperties.getProperty(PGProperty.USER.getName());
@@ -434,7 +470,7 @@ public class JdbcBasePlugin extends BasePlugin {
         }
 
         // Ok. It is fine to work with this postgres datasource
-}
+    }
 
     /**
      * Prepare a JDBC PreparedStatement
