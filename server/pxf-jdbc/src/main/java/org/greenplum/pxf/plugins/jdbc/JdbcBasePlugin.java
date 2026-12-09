@@ -226,7 +226,8 @@ public class JdbcBasePlugin extends BasePlugin {
         }
 
         // Required parameter. Can be auto-overwritten by user options
-        jdbcUrl = configuration.get(JDBC_URL_PROPERTY_NAME);
+        // Trimmed the same way HikariCP trims it, so the checks below see the URL that is used
+        jdbcUrl = StringUtils.trim(configuration.get(JDBC_URL_PROPERTY_NAME));
         assertMandatoryParameter(jdbcUrl, JDBC_URL_PROPERTY_NAME, JDBC_URL_OPTION_NAME);
 
         // Required metadata
