@@ -27,10 +27,15 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
@@ -414,6 +419,31 @@ public class JdbcBasePluginTest {
     }
 
     @Test
+    public void testGetConnectionWithUserInUrlAndPasswordInConfiguration() throws SQLException {
+        configuration = new Configuration();
+        configuration.set("jdbc.driver", "org.postgresql.Driver");
+        configuration.set("jdbc.url", "jdbc:postgresql://example.com/test-url?user=test-user");
+        configuration.set("jdbc.password", "test-password");
+
+        context.setServerName("test-server");
+        context.setConfiguration(configuration);
+
+        when(mockConnectionManager.getConnection(any(), any(), any(), anyBoolean(), any(), any())).thenReturn(mockConnection);
+        when(mockConnection.getMetaData()).thenReturn(mockMetaData);
+
+        JdbcBasePlugin plugin = getPlugin(mockConnectionManager, mockSecureLogin, context);
+        Connection conn = plugin.getConnection();
+
+        assertSame(mockConnection, conn);
+
+        // the password must reach the driver, otherwise it falls back to .pgpass
+        Properties properties = new Properties();
+        properties.setProperty("password", "test-password");
+
+        verify(mockConnectionManager).getConnection("test-server", "jdbc:postgresql://example.com/test-url?user=test-user", properties, true, poolProps, null);
+    }
+
+    @Test
     public void testGetConnectionErrorWithoutUser1() throws SQLException {
         configuration.set("jdbc.driver", "org.postgresql.Driver");
         configuration.set("jdbc.url", "jdbc:postgresql://example.com/test-url");
@@ -468,6 +498,121 @@ public class JdbcBasePluginTest {
         assertSame(mockConnection, conn);
 
         verify(mockConnectionManager).getConnection("test-server", "jdbc:postgresql://example.com/db?user=test-user&password=test-password", new Properties(), true, poolProps, null);
+    }
+
+    @Test
+    public void testUserInUrlWithoutPassword(@TempDir Path tempDir) throws IOException {
+        // a password in .pgpass must not count as a password written in the URL
+        Path pgpass = Files.write(tempDir.resolve("pgpass"),
+                "example.com:5432:db:test-user:pgpass-password\n".getBytes(StandardCharsets.UTF_8));
+        String previous = System.setProperty("org.postgresql.pgpassfile", pgpass.toString());
+        try {
+            assertPostgresUrlRejected("jdbc:postgresql://example.com/db?user=test-user",
+                    "PostgreSQL JDBC password has not been set");
+        } finally {
+            if (previous == null) {
+                System.clearProperty("org.postgresql.pgpassfile");
+            } else {
+                System.setProperty("org.postgresql.pgpassfile", previous);
+            }
+        }
+    }
+
+    @Test
+    public void testCredentialsFromServiceFile(@TempDir Path tempDir) throws IOException {
+        // user and password from pg_service.conf must not count as values written in the URL
+        Path serviceFile = Files.write(tempDir.resolve("pg_service.conf"),
+                ("[test-service]\nhost=example.com\nport=5432\ndbname=db\n"
+                        + "user=test-user\npassword=service-password\n").getBytes(StandardCharsets.UTF_8));
+        String previous = System.setProperty("org.postgresql.pgservicefile", serviceFile.toString());
+        try {
+            assertPostgresUrlRejected("jdbc:postgresql://?service=test-service",
+                    "PostgreSQL JDBC user has not been set");
+            assertPostgresUrlRejected("jdbc:postgresql://?service=test-service&user=test-user",
+                    "PostgreSQL JDBC password has not been set");
+        } finally {
+            if (previous == null) {
+                System.clearProperty("org.postgresql.pgservicefile");
+            } else {
+                System.setProperty("org.postgresql.pgservicefile", previous);
+            }
+        }
+    }
+
+    @Test
+    public void testEmptyPasswordInUrl() {
+        assertPostgresUrlRejected("jdbc:postgresql://example.com/db?user=test-user&password=",
+                "PostgreSQL JDBC password has not been set");
+        assertPostgresUrlRejected("jdbc:postgresql://example.com/db?user=test-user&password",
+                "PostgreSQL JDBC password has not been set");
+    }
+
+    @Test
+    public void testEmptyUserInUrl() {
+        assertPostgresUrlRejected("jdbc:postgresql://example.com/db?user=&password=test-password",
+                "PostgreSQL JDBC user has not been set");
+    }
+
+    @Test
+    public void testLastUrlParameterWins() {
+        // the PostgreSQL driver uses the last occurrence of a URL parameter
+        assertPostgresUrlRejected("jdbc:postgresql://example.com/db?user=test-user&password=test-password&password=",
+                "PostgreSQL JDBC password has not been set");
+        assertPostgresUrlAccepted("jdbc:postgresql://example.com/db?password=&user=test-user&password=test-password");
+    }
+
+    @Test
+    public void testUrlParametersWithSpecialCharacters() {
+        assertPostgresUrlAccepted("jdbc:postgresql://example.com/db?user=test-user&password=p%40ss%26word%3D1");
+        assertPostgresUrlAccepted("jdbc:postgresql://example.com/db?user=test-user&password=pass=word");
+        assertPostgresUrlAccepted("jdbc:postgresql://host1,host2:5433/db?ssl&&user=test-user&password=a+b&");
+    }
+
+    @Test
+    public void testUrlParametersWithoutQuery() {
+        assertPostgresUrlRejected("jdbc:postgresql://example.com/db",
+                "PostgreSQL JDBC user has not been set");
+        assertPostgresUrlRejected("jdbc:postgresql://example.com/db?",
+                "PostgreSQL JDBC user has not been set");
+    }
+
+    @Test
+    public void testGetConnectionWithoutCredentialsHardeningDisabled() throws SQLException {
+        configuration = new Configuration();
+        configuration.set("jdbc.driver", "org.postgresql.Driver");
+        configuration.set("jdbc.url", "jdbc:postgresql://example.com/test-url");
+        context.setConfiguration(configuration);
+
+        context.setServerName("test-server");
+
+        when(mockConnectionManager.getConnection(any(), any(), any(), anyBoolean(), any(), any())).thenReturn(mockConnection);
+        when(mockConnection.getMetaData()).thenReturn(mockMetaData);
+
+        PxfJdbcProperties jdbcProperties = new PxfJdbcProperties();
+        jdbcProperties.getPostgres().setHardening(false);
+
+        JdbcBasePlugin plugin = getPlugin(mockConnectionManager, mockSecureLogin, jdbcProperties, context);
+        Connection conn = plugin.getConnection();
+
+        assertSame(mockConnection, conn);
+
+        verify(mockConnectionManager).getConnection("test-server", "jdbc:postgresql://example.com/test-url", new Properties(), true, poolProps, null);
+    }
+
+    @Test
+    public void testGetConnectionWithoutPasswordHardeningEnabledExplicitly() {
+        configuration.set("jdbc.driver", "org.postgresql.Driver");
+        configuration.set("jdbc.url", "jdbc:postgresql://example.com/test-url");
+        configuration.set("jdbc.password", "");
+
+        context.setServerName("test-server");
+
+        PxfJdbcProperties jdbcProperties = new PxfJdbcProperties();
+        jdbcProperties.getPostgres().setHardening(true);
+
+        Exception e = assertThrows(IllegalArgumentException.class,
+                () -> getPlugin(mockConnectionManager, mockSecureLogin, jdbcProperties, context));
+        assertEquals("PostgreSQL JDBC password has not been set", e.getMessage());
     }
 
     @Test
@@ -633,8 +778,33 @@ public class JdbcBasePluginTest {
         assertTrue(plugin.isDateWideRange);
     }
 
+    private void setPostgresUrlOnly(String url) {
+        configuration = new Configuration();
+        configuration.set("jdbc.driver", "org.postgresql.Driver");
+        configuration.set("jdbc.url", url);
+        context.setConfiguration(configuration);
+        context.setServerName("test-server");
+    }
+
+    private void assertPostgresUrlRejected(String url, String expectedMessage) {
+        setPostgresUrlOnly(url);
+        Exception e = assertThrows(IllegalArgumentException.class,
+                () -> getPlugin(mockConnectionManager, mockSecureLogin, context), url);
+        assertEquals(expectedMessage, e.getMessage(), url);
+    }
+
+    private void assertPostgresUrlAccepted(String url) {
+        setPostgresUrlOnly(url);
+        getPlugin(mockConnectionManager, mockSecureLogin, context);
+    }
+
     private JdbcBasePlugin getPlugin(ConnectionManager mockConnectionManager, SecureLogin mockSecureLogin, RequestContext context) {
-        JdbcBasePlugin plugin = new JdbcBasePlugin(mockConnectionManager, mockSecureLogin);
+        return getPlugin(mockConnectionManager, mockSecureLogin, new PxfJdbcProperties(), context);
+    }
+
+    private JdbcBasePlugin getPlugin(ConnectionManager mockConnectionManager, SecureLogin mockSecureLogin,
+                                     PxfJdbcProperties jdbcProperties, RequestContext context) {
+        JdbcBasePlugin plugin = new JdbcBasePlugin(mockConnectionManager, mockSecureLogin, jdbcProperties);
         plugin.setRequestContext(context);
         plugin.afterPropertiesSet();
         return plugin;
