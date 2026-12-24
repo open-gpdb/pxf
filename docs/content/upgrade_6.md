@@ -157,6 +157,10 @@ After you install the new version of PXF, perform the following procedure:
         </property>
         ```
 
+1. **If you use JDBC named queries**, check that each SQL file resides directly in `$PXF_BASE/servers/<server_name>/`. PXF rejects query names containing `/`, `\`, `:`, or null characters and symbolic links to files outside that directory.
+
+    Copy affected SQL files into that directory and rename them as needed. Update external table `LOCATION` clauses or foreign table `resource` options to use `query:<query_name>` without the `.sql` extension or directory components. See [JDBC Named Query Configuration](jdbc_cfg.html#namedquery).
+
 1. Synchronize the PXF configuration from the coordinator host to the standby coordinator host and each Greenplum Database segment host. For example:
 
     ``` shell
