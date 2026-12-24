@@ -569,6 +569,29 @@ public class JdbcBasePluginTest {
     }
 
     @Test
+    public void testUrlWithLeadingWhitespace() {
+        assertPostgresUrlRejected(" \n\tjdbc:postgresql://example.com/db?user=test-user",
+                "PostgreSQL JDBC password has not been set");
+    }
+
+    @Test
+    public void testGetConnectionWithTrimmedUrl() throws SQLException {
+        configuration.set("jdbc.driver", "org.postgresql.Driver");
+        configuration.set("jdbc.url", "\n  jdbc:postgresql://example.com/db  \n");
+
+        context.setServerName("test-server");
+
+        when(mockConnectionManager.getConnection(any(), any(), any(), anyBoolean(), any(), any())).thenReturn(mockConnection);
+        when(mockConnection.getMetaData()).thenReturn(mockMetaData);
+
+        JdbcBasePlugin plugin = getPlugin(mockConnectionManager, mockSecureLogin, context);
+        plugin.getConnection();
+
+        // the URL that passed the checks is the URL given to the connection manager
+        verify(mockConnectionManager).getConnection("test-server", "jdbc:postgresql://example.com/db", getDefaultConnectionProperties(), true, poolProps, null);
+    }
+
+    @Test
     public void testUrlParametersWithoutQuery() {
         assertPostgresUrlRejected("jdbc:postgresql://example.com/db",
                 "PostgreSQL JDBC user has not been set");
