@@ -33,9 +33,6 @@ dependencies {
     // MySQL
     implementation('mysql:mysql-connector-java:8.0.26')       { transitive = false }
 
-    // Snowflake
-    implementation('net.snowflake:snowflake-jdbc:3.13.9')
-
     // ORA
     implementation('com.oracle.database.jdbc:ojdbc11:23.3.0.23.09')
     implementation('com.oracle.database.jdbc:ucp11:23.3.0.23.09')
